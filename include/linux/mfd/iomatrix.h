@@ -116,6 +116,9 @@ int iomatrix_regmap_spic_read(struct regmap *map, u32 addr, u8 *buf, u32 len);
 int iomatrix_regmap_spic_update(struct regmap *map);
 int iomatrix_regmap_spic_reboot(struct regmap *map);
 
+int iomatrix_regmap_write_read(struct regmap *map, u32 w_reg, u32 w_val,
+			       u32 r_reg, u32 *r_val);
+
 int iomatrix_regmap_peci_oob(struct regmap *map, const u8 *cmd_buf, u32 cmd_len,
 			     u8 *resp_buf, u32 *resp_len);
 

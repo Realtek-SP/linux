@@ -51,6 +51,7 @@
 #define CMD_WRITE_MEM	  (0x03) /* single 32-bit write */
 #define CMD_READ_MEM	  (0x04) /* single 32-bit read */
 #define CMD_WRITE_MEM_MSK (0x07) /* single 32-bit masked write */
+#define CMD_WRITE_READ_MEM (0x09) /* 32-bit write then 32-bit read */
 #define CMD_PECI_OOB	  (0x0A) /* PECI over eSPI OOB transaction */
 #define CMD_WRITE_SPIC	  (0x0B) /* SPI flash write (fill EC sector buffer) */
 #define CMD_READ_SPIC	  (0x0C) /* SPI flash read (reserved) */
@@ -703,6 +704,50 @@ int iomatrix_regmap_peci_oob(struct regmap *map, const u8 *cmd_buf, u32 cmd_len,
 	return ret;
 }
 EXPORT_SYMBOL_GPL(iomatrix_regmap_peci_oob);
+
+/*
+ * Write @w_reg then read @r_reg in one EC command, bypassing the regmap
+ * cache.  Payload = w_reg(4) + w_val(4) + r_reg(4).
+ */
+int iomatrix_regmap_write_read(struct regmap *map, u32 w_reg, u32 w_val,
+			       u32 r_reg, u32 *r_val)
+{
+	u8 req_buf[HEAD_BYTES + REG_BYTES + VAL_BYTES + REG_BYTES];
+	struct device *dev;
+	u32 payload = 0;
+	u8 rsp_type;
+	int ret;
+
+	if (!map || !r_val)
+		return -EINVAL;
+
+	dev = map->bus_context;
+
+	req_buf[0] = CMD_WRITE_READ_MEM;
+	req_buf[1] = 0;
+	req_buf[2] = REG_BYTES + VAL_BYTES + REG_BYTES;
+	put_unaligned_le32(w_reg, &req_buf[HEAD_BYTES]);
+	put_unaligned_le32(w_val, &req_buf[HEAD_BYTES + REG_BYTES]);
+	put_unaligned_le32(r_reg, &req_buf[HEAD_BYTES + REG_BYTES + VAL_BYTES]);
+
+	map->lock(map->lock_arg);
+	ret = iomatrix_send_and_recv(dev, DELAY_US_RDWR_MEM, req_buf,
+				     sizeof(req_buf), CMD_WRITE_READ_MEM,
+				     VAL_BYTES, &rsp_type, &payload);
+	map->unlock(map->lock_arg);
+	if (ret < 0)
+		return ret;
+
+	if (rsp_type == RSP_DAT) {
+		*r_val = payload;
+		return 0;
+	}
+
+	dev_err(dev, "Write-read failed: rsp_type 0x%02x, code 0x%08x\n",
+		rsp_type, payload);
+	return -EPROTO;
+}
+EXPORT_SYMBOL_GPL(iomatrix_regmap_write_read);
 
 static int regmap_i2c_write(void *context, u32 reg, u32 val)
 {

@@ -26,7 +26,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/irq.h>
+#include <linux/mfd/iomatrix.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -141,6 +143,11 @@
 #define KCS_CHANNEL_MAX 4
 
 #define OBE_POLL_PERIOD (HZ)
+/* Empty STR reads before the poll hands back to the IBF interrupt */
+#define KCS_POLL_IDLE_MAX 3
+
+#define KCS_STR_STATE_MASK    GENMASK(7, 6)
+#define KCS_STR_STATE_UNKNOWN 0xff /* never equals a masked state */
 
 struct rts591x_kcs_bmc {
 	struct kcs_bmc_device kcs_bmc;
@@ -148,6 +155,27 @@ struct rts591x_kcs_bmc {
 	struct regmap *regmap;
 	phys_addr_t base;
 	u32 chan;
+
+	/* STR[7:6] cache, refreshed by the STR read of every client event */
+	u8 str_state;
+	/* STR as last read, for the poll work to decide on a slow re-poll */
+	u8 str_last;
+
+	struct {
+		struct mutex lock;
+		bool wanted; /* requested by the client */
+		bool held; /* turned off by the poll work */
+		bool hw; /* value last written */
+	} ibf;
+
+	/* ODR write held back within an event to merge with its IDR read */
+	struct {
+		struct mutex lock;
+		struct task_struct *task; /* task handling the event */
+		bool idr_read; /* the event has read IDR */
+		bool pending;
+		u8 data;
+	} odr;
 
 	struct {
 		spinlock_t lock;
@@ -163,14 +191,50 @@ to_rts591x_kcs_bmc(struct kcs_bmc_device *kcs_bmc)
 	return container_of(kcs_bmc, struct rts591x_kcs_bmc, kcs_bmc);
 }
 
+static bool rts591x_kcs_in_event(struct rts591x_kcs_bmc *priv)
+{
+	return priv->odr.task == current;
+}
+
+static void rts591x_kcs_flush_odr(struct rts591x_kcs_bmc *priv)
+{
+	int rc;
+
+	if (!priv->odr.pending)
+		return;
+
+	priv->odr.pending = false;
+	rc = regmap_write(priv->regmap, priv->kcs_bmc.ioreg.odr,
+			  priv->odr.data);
+	WARN(rc != 0, "regmap_write() failed: %d\n", rc);
+}
+
 static u8 rts591x_kcs_inb(struct kcs_bmc_device *kcs_bmc, u32 reg)
 {
 	struct rts591x_kcs_bmc *priv = to_rts591x_kcs_bmc(kcs_bmc);
+	bool in_event = rts591x_kcs_in_event(priv);
 	u32 val = 0;
 	int rc;
 
-	rc = regmap_read(priv->regmap, reg, &val);
+	if (in_event && reg == kcs_bmc->ioreg.idr && priv->odr.pending) {
+		priv->odr.idr_read = true;
+		priv->odr.pending = false;
+		rc = iomatrix_regmap_write_read(priv->regmap,
+						kcs_bmc->ioreg.odr,
+						priv->odr.data, reg, &val);
+	} else {
+		if (in_event) {
+			priv->odr.idr_read |= reg == kcs_bmc->ioreg.idr;
+			rts591x_kcs_flush_odr(priv);
+		}
+		rc = regmap_read(priv->regmap, reg, &val);
+	}
 	WARN(rc != 0, "regmap_read() failed: %d\n", rc);
+
+	if (rc == 0 && reg == kcs_bmc->ioreg.str) {
+		priv->str_state = val & KCS_STR_STATE_MASK;
+		WRITE_ONCE(priv->str_last, val);
+	}
 
 	return rc == 0 ? (u8)val : 0;
 }
@@ -180,6 +244,15 @@ static void rts591x_kcs_outb(struct kcs_bmc_device *kcs_bmc, u32 reg, u8 data)
 	struct rts591x_kcs_bmc *priv = to_rts591x_kcs_bmc(kcs_bmc);
 	int rc;
 
+	if (rts591x_kcs_in_event(priv)) {
+		rts591x_kcs_flush_odr(priv);
+		if (reg == kcs_bmc->ioreg.odr && !priv->odr.idr_read) {
+			priv->odr.data = data;
+			priv->odr.pending = true;
+			return;
+		}
+	}
+
 	rc = regmap_write(priv->regmap, reg, data);
 	WARN(rc != 0, "regmap_write() failed: %d\n", rc);
 }
@@ -188,10 +261,20 @@ static void rts591x_kcs_updateb(struct kcs_bmc_device *kcs_bmc, u32 reg,
 				u8 mask, u8 val)
 {
 	struct rts591x_kcs_bmc *priv = to_rts591x_kcs_bmc(kcs_bmc);
+	bool state = reg == kcs_bmc->ioreg.str && mask == KCS_STR_STATE_MASK;
 	int rc;
+
+	if (state && (val & mask) == priv->str_state)
+		return;
+
+	if (rts591x_kcs_in_event(priv))
+		rts591x_kcs_flush_odr(priv);
 
 	rc = regmap_update_bits(priv->regmap, reg, mask, val);
 	WARN(rc != 0, "regmap_update_bits() failed: %d\n", rc);
+
+	if (state)
+		priv->str_state = rc ? KCS_STR_STATE_UNKNOWN : val & mask;
 }
 
 static void rts591x_kcs_enable_channel(struct kcs_bmc_device *kcs_bmc,
@@ -251,31 +334,86 @@ static int rts591x_kcs_of_get_io_address(struct device *dev, u32 addrs[2])
 	return rc;
 }
 
-static void rts591x_kcs_check_obe(struct work_struct *work)
+/* Run the client event; only this task holds ODR writes back */
+static irqreturn_t rts591x_kcs_handle_event(struct rts591x_kcs_bmc *priv)
+{
+	irqreturn_t rc;
+
+	mutex_lock(&priv->odr.lock);
+	priv->odr.task = current;
+	priv->odr.idr_read = false;
+	rc = kcs_bmc_handle_event(&priv->kcs_bmc);
+	rts591x_kcs_flush_odr(priv);
+	priv->odr.task = NULL;
+	mutex_unlock(&priv->odr.lock);
+
+	return rc;
+}
+
+static void rts591x_kcs_ibf_update(struct rts591x_kcs_bmc *priv)
+{
+	bool enable = priv->ibf.wanted && !priv->ibf.held;
+
+	if (enable == priv->ibf.hw)
+		return;
+
+	if (!regmap_update_bits(priv->regmap,
+				priv->base + KCS_INTERRUPT_ENABLE_REGISTER,
+				IBFINTEN_MASK, enable * IBFINTEN_ENABLE))
+		priv->ibf.hw = enable;
+}
+
+static void rts591x_kcs_ibf_hold(struct rts591x_kcs_bmc *priv, bool hold)
+{
+	mutex_lock(&priv->ibf.lock);
+	priv->ibf.held = hold;
+	rts591x_kcs_ibf_update(priv);
+	mutex_unlock(&priv->ibf.lock);
+}
+
+static void rts591x_kcs_kick_poll(struct rts591x_kcs_bmc *priv)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&priv->obe.lock, flags);
+	if (!priv->obe.remove)
+		mod_delayed_work(system_wq, &priv->obe.work, 0);
+	spin_unlock_irqrestore(&priv->obe.lock, flags);
+}
+
+/*
+ * Poll STR for the next host byte with IBFINTEN off, and hand back to the
+ * IBF interrupt after KCS_POLL_IDLE_MAX empty reads.
+ */
+static void rts591x_kcs_poll(struct work_struct *work)
 {
 	struct rts591x_kcs_bmc *priv = container_of(
 		to_delayed_work(work), struct rts591x_kcs_bmc, obe.work);
 	unsigned long flags;
-	u8 str;
+	unsigned int idle;
+	irqreturn_t rc;
+
+	if (READ_ONCE(priv->obe.remove))
+		return;
+
+	do {
+		rts591x_kcs_ibf_hold(priv, true);
+		for (idle = 0; idle < KCS_POLL_IDLE_MAX &&
+			       !READ_ONCE(priv->obe.remove);) {
+			rc = rts591x_kcs_handle_event(priv);
+			idle = rc == IRQ_HANDLED ? 0 : idle + 1;
+		}
+		rts591x_kcs_ibf_hold(priv, false);
+
+		/* A byte written while IBFINTEN was off may raise no IRQ */
+		rc = rts591x_kcs_handle_event(priv);
+	} while (rc == IRQ_HANDLED && !READ_ONCE(priv->obe.remove));
 
 	spin_lock_irqsave(&priv->obe.lock, flags);
-	if (!priv->obe.enabled || priv->obe.remove) {
-		spin_unlock_irqrestore(&priv->obe.lock, flags);
-		return;
-	}
+	if (priv->obe.enabled && !priv->obe.remove &&
+	    (READ_ONCE(priv->str_last) & KCS_BMC_STR_OBF))
+		mod_delayed_work(system_wq, &priv->obe.work, OBE_POLL_PERIOD);
 	spin_unlock_irqrestore(&priv->obe.lock, flags);
-
-	str = rts591x_kcs_inb(&priv->kcs_bmc, priv->kcs_bmc.ioreg.str);
-	if (str & KCS_BMC_STR_OBF) {
-		spin_lock_irqsave(&priv->obe.lock, flags);
-		if (priv->obe.enabled && !priv->obe.remove)
-			mod_delayed_work(system_wq, &priv->obe.work,
-					 OBE_POLL_PERIOD);
-		spin_unlock_irqrestore(&priv->obe.lock, flags);
-		return;
-	}
-
-	kcs_bmc_handle_event(&priv->kcs_bmc);
 }
 
 static void rts591x_kcs_irq_mask_update(struct kcs_bmc_device *kcs_bmc, u8 mask,
@@ -291,18 +429,19 @@ static void rts591x_kcs_irq_mask_update(struct kcs_bmc_device *kcs_bmc, u8 mask,
 		priv->obe.enabled = enable;
 		spin_unlock_irqrestore(&priv->obe.lock, flags);
 
-		if (enable)
-			mod_delayed_work(system_wq, &priv->obe.work, 0);
-		else
+		/* Within an event, whoever runs it starts or continues the poll */
+		if (!enable)
 			cancel_delayed_work(&priv->obe.work);
+		else if (!rts591x_kcs_in_event(priv))
+			rts591x_kcs_kick_poll(priv);
 	}
 
-	if (mask & KCS_BMC_EVENT_TYPE_IBF)
-		regmap_update_bits(priv->regmap,
-				   priv->base + KCS_INTERRUPT_ENABLE_REGISTER,
-				   IBFINTEN_MASK,
-				   !!(state & KCS_BMC_EVENT_TYPE_IBF) *
-					   IBFINTEN_ENABLE);
+	if (mask & KCS_BMC_EVENT_TYPE_IBF) {
+		mutex_lock(&priv->ibf.lock);
+		priv->ibf.wanted = state & KCS_BMC_EVENT_TYPE_IBF;
+		rts591x_kcs_ibf_update(priv);
+		mutex_unlock(&priv->ibf.lock);
+	}
 }
 
 static const struct kcs_bmc_device_ops rts591x_kcs_ops = {
@@ -314,9 +453,14 @@ static const struct kcs_bmc_device_ops rts591x_kcs_ops = {
 
 static irqreturn_t rts591x_kcs_irq(int irq, void *arg)
 {
-	struct kcs_bmc_device *kcs_bmc = arg;
+	struct rts591x_kcs_bmc *priv = arg;
+	irqreturn_t rc;
 
-	return kcs_bmc_handle_event(kcs_bmc);
+	rc = rts591x_kcs_handle_event(priv);
+	if (rc == IRQ_HANDLED)
+		rts591x_kcs_kick_poll(priv);
+
+	return rc;
 }
 
 static int rts591x_kcs_probe(struct platform_device *pdev)
@@ -361,10 +505,15 @@ static int rts591x_kcs_probe(struct platform_device *pdev)
 	kcs_bmc->ops = &rts591x_kcs_ops;
 	kcs_bmc->io_can_sleep = true;
 
+	priv->str_state = KCS_STR_STATE_UNKNOWN;
+	mutex_init(&priv->odr.lock);
+	mutex_init(&priv->ibf.lock);
+	priv->ibf.hw = true; /* unknown: make the first update write it */
+
 	spin_lock_init(&priv->obe.lock);
 	priv->obe.enabled = false;
 	priv->obe.remove = false;
-	INIT_DELAYED_WORK(&priv->obe.work, rts591x_kcs_check_obe);
+	INIT_DELAYED_WORK(&priv->obe.work, rts591x_kcs_poll);
 
 	irq = platform_get_irq(pdev, 0);
 	if (irq < 0) {
@@ -374,7 +523,7 @@ static int rts591x_kcs_probe(struct platform_device *pdev)
 
 	/* Host to BMC IRQ */
 	rc = devm_request_threaded_irq(dev, irq, NULL, rts591x_kcs_irq,
-				       IRQF_ONESHOT, dev_name(dev), kcs_bmc);
+				       IRQF_ONESHOT, dev_name(dev), priv);
 	if (rc) {
 		dev_err(dev, "Failed to request IRQ: %d\n", rc);
 		return rc;
