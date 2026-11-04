@@ -437,10 +437,31 @@ static void rts591x_kcs_irq_mask_update(struct kcs_bmc_device *kcs_bmc, u8 mask,
 	}
 
 	if (mask & KCS_BMC_EVENT_TYPE_IBF) {
+		bool enable = state & KCS_BMC_EVENT_TYPE_IBF;
+		bool was;
+
 		mutex_lock(&priv->ibf.lock);
-		priv->ibf.wanted = state & KCS_BMC_EVENT_TYPE_IBF;
+		was = priv->ibf.wanted;
+		priv->ibf.wanted = enable;
 		rts591x_kcs_ibf_update(priv);
 		mutex_unlock(&priv->ibf.lock);
+
+		/*
+		 * The host may have written a byte before a client opened the
+		 * channel, while IBFINTEN was off, and that byte raises no IRQ
+		 * once it is turned on. Poll once so it is not left pending
+		 * until the host times out.
+		 */
+		if (enable && !was && !rts591x_kcs_in_event(priv)) {
+			u8 str = rts591x_kcs_inb(kcs_bmc, kcs_bmc->ioreg.str);
+
+			if (str & KCS_BMC_STR_IBF)
+				dev_info(
+					kcs_bmc->dev,
+					"host byte pending on open, STR 0x%02x\n",
+					str);
+			rts591x_kcs_kick_poll(priv);
+		}
 	}
 }
 
